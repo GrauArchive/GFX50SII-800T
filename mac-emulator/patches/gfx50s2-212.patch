@@ -1,0 +1,1524 @@
+diff --git a/crates/emulator-cli/src/bin/fujimod-emulator.rs b/crates/emulator-cli/src/bin/fujimod-emulator.rs
+index b588697..a104d77 100644
+--- a/crates/emulator-cli/src/bin/fujimod-emulator.rs
++++ b/crates/emulator-cli/src/bin/fujimod-emulator.rs
+@@ -1205,7 +1205,6 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+         "application-profile",
+         &[
+             ("manifest", run.manifest.is_some()),
+-            ("watch_pcs", run.watch_pcs.is_some()),
+             ("watch_writes", run.watch_writes.is_some()),
+             ("watch_reads", run.watch_reads.is_some()),
+             ("dump", run.dump.is_some()),
+@@ -1214,7 +1213,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+     )?;
+     options
+         .actions
+-        .refuse("application-profile", false, true, true, true, false)?;
++        .refuse("application-profile", true, true, true, true, false)?;
+     let resolved = options.resolved.clone();
+     let card = Boot::card(&options.cards.first());
+     if !card.present || card.write_protected {
+@@ -1263,6 +1262,16 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+                 .collect::<Vec<_>>(),
+         )
+     };
++    let mut gpio_events = {
++        let mut scheduled = options.actions.gpio.clone();
++        scheduled.sort_by_key(|event| event.0);
++        std::collections::VecDeque::from(
++            scheduled
++                .into_iter()
++                .map(|(at, port, pin, high)| (Duration::from_millis(at), port, pin, high))
++                .collect::<Vec<_>>(),
++        )
++    };
+     let mut keys = boot::host::parse_keys(
+         options.actions.keys().as_deref(),
+         options.actions.taps().as_deref(),
+@@ -1304,6 +1313,24 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+     }
+     session.board.set_execution_policy(policy)?;
+     session.board.install_discovery_callee_stubs(&stubs)?;
++    if let Some(pcs) = &run.watch_pcs {
++        let mut addrs: Vec<u64> = pcs
++            .split(',')
++            .filter(|s| !s.trim().is_empty())
++            .map(|s| {
++                let s = s.trim();
++                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
++                    u64::from_str_radix(hex, 16)
++                } else {
++                    s.parse::<u64>()
++                }
++                .map_err(|e| format!("bad watch pc {s}: {e}"))
++            })
++            .collect::<Result<_, _>>()?;
++        addrs.sort_unstable();
++        addrs.dedup();
++        session.board.watch_pcs(&addrs)?;
++    }
+     let trace = trace_output
+         .as_ref()
+         .map(|output| output.begin(session))
+@@ -1311,11 +1338,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+     if let Some(scene) = scene {
+         started.board.set_scene(&scene)?;
+     }
+-    for (_, port, pin, high) in &options.actions.gpio {
+-        started.board.gpio_input(*port, *pin, *high)?;
+-    }
+-    for (_, address, word) in &options.actions.pokes {
+-        started.board.write(*address, &word.to_le_bytes())?;
++    for (at, address, word) in &options.actions.pokes {
++        if *at == 0 {
++            started.board.write(*address, &word.to_le_bytes())?;
++        }
+     }
+     let frames = boot::output::Outputs::default();
+     if let Some(directory) = &output {
+@@ -1372,6 +1398,16 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+             board.board.adc_input(channel, sample)?;
+             adc_events.pop_front();
+         }
++        let mut next_gpio = None;
++        while let Some(&(delay, port, pin, high)) = gpio_events.front() {
++            let at = deadline(delay);
++            if at > now {
++                next_gpio = Some(at);
++                break;
++            }
++            board.board.gpio_input(port, pin, high)?;
++            gpio_events.pop_front();
++        }
+         let next_patch = patches.advance(&board.board, now, start, board.ticks_per_second)?;
+         if let Some(loaded) = &mut loaded_mod {
+             loaded.advance(&board.board, now, &stubbed)?;
+@@ -1406,6 +1442,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+             .chain(next_power)
+             .chain(next_picture)
+             .chain(next_adc)
++            .chain(next_gpio)
+             .min())
+     })?;
+     if let Some(directory) = &output {
+@@ -1445,6 +1482,9 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
+     if !started.camera_settings.is_null() {
+         state["camera_settings"] = started.camera_settings.clone();
+     }
++    if run.watch_pcs.is_some() {
++        state["watch_pcs"] = serde_json::json!(session.board.pc_entries());
++    }
+     state["cpu_backend"] = serde_json::json!(cpu_backend);
+     if let Some(output) = output {
+         let report = serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?;
+diff --git a/crates/emulator-exr2-serial/src/serial_dma.rs b/crates/emulator-exr2-serial/src/serial_dma.rs
+index 2086064..e3e10fb 100644
+--- a/crates/emulator-exr2-serial/src/serial_dma.rs
++++ b/crates/emulator-exr2-serial/src/serial_dma.rs
+@@ -196,11 +196,11 @@ impl Transport {
+                 .map(|routing| routing as &mut dyn Device)
+                 .ok_or_else(|| "EXR II serial/DMA routing block is absent".into());
+         }
+-        if let Some(uart) = self.uart.as_mut().filter(|u| {
++        if self.uart.as_ref().is_some_and(|u| {
+             let (begin, end) = u.window();
+             begin <= address && address < end
+         }) {
+-            return Ok(uart);
++            return Ok(self.uart.as_mut().unwrap());
+         }
+         if self.contains(address, size) {
+             return Ok(&mut self.dma);
+diff --git a/crates/emulator-ip/src/jpeg.rs b/crates/emulator-ip/src/jpeg.rs
+index bd788a8..de21606 100644
+--- a/crates/emulator-ip/src/jpeg.rs
++++ b/crates/emulator-ip/src/jpeg.rs
+@@ -426,6 +426,16 @@ impl Encoder {
+             self.address(DESTINATION, DESTINATION_HIGH),
+             &stream[..stream.len().min(limit)],
+         )?;
++        // RAM consumed by the encoder, observed after encoding, never altered here.
++        let mut cnt=0u32;
++        let mut sum=0u64;
++        let mut hash=0xcbf29ce484222325u64;
++        for p in source.chunks_exact(4) {
++            hash=(hash ^ u32::from_le_bytes(p.try_into().unwrap()) as u64).wrapping_mul(1099511628211);
++            if p[3]>128 {cnt+=1;}
++            sum+=u64::from(p[3]);
++        }
++        eprintln!("LAB JPEG src={:x} fmt={:x} size={width}x{height} pitch_px={} origin={:x} cr_gt128={cnt} cr_sum={sum} hash={hash:016x} bytes={} limit={limit} ticks={}",self.word(SOURCE),self.word(FORMAT),self.word(PITCH),self.word(WINDOW_ORIGIN),stream.len(),cx.now());
+         self.state.stream = stream.len() as u32;
+         Ok(())
+     }
+diff --git a/crates/emulator-sensor-input/src/sensor.rs b/crates/emulator-sensor-input/src/sensor.rs
+index 79bed00..880d5c9 100644
+--- a/crates/emulator-sensor-input/src/sensor.rs
++++ b/crates/emulator-sensor-input/src/sensor.rs
+@@ -344,7 +344,9 @@ impl Sensor {
+     /// The sensor command block's timing generator words +0x180..+0x1b0 were written: with a
+     /// [`GeneratorTiming`] the sensor keeps the frame length (+0x194) and line length (+0x198).
+     pub fn generator_write(&self, offset: u64, value: u32) {
+-        if self.9.is_none() || !matches!(offset, 0x194 | 0x198) {
++        if (self.9.is_none() && std::env::var_os("GFX50S2_READOUT_HZ").is_none())
++            || !matches!(offset, 0x194 | 0x198)
++        {
+             return;
+         }
+         let mut s = self.0.lock().unwrap();
+@@ -361,6 +363,21 @@ impl Sensor {
+     /// programmed frame length, otherwise `stand_in` (the device's configured period).
+     pub fn frame_ticks(&self, stand_in: u64) -> u64 {
+         let s = self.0.lock().unwrap();
++        // Local GFX50S II 2.12 experiment. Use only the single full-size
++        // combination seen on this camera, never the variable LV patterns.
++        // Keep ordinary frame-end logic, interrupt sources and delays intact.
++        // 0 is the no-correction control. Clock is a host model parameter.
++        static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++        let hz=*HZ.get_or_init(|| std::env::var("GFX50S2_READOUT_HZ")
++            .map(|w| w.parse::<u64>().expect("GFX50S2_READOUT_HZ"))
++            .unwrap_or_default());
++        if self.9.is_none() && self.5.is_none() && hz>0 {
++            if let Some([lines, clocks])=s.generator.map(|v|v.map(|w| u64::from(w&65535))) {
++                if (lines, clocks)==(6348,2614) {
++                    return (lines*clocks*54_000_000/hz).max(1);
++                }
++            }
++        }
+         self.timed_frame_ticks(&s).unwrap_or(stand_in)
+     }
+     /// The programmed frame length while the decoded readout ([`FrameTiming`]) or the readout
+@@ -862,6 +879,11 @@ impl Sensor {
+                 s.registers.get(&register).copied().unwrap_or(mask) & mask == 0
+             })
+     }
++    /// True when the sensor was programmed with 3-byte Sub-LVDS IMX161 packets (banks 0x02/0x03).
++    pub fn is_sublvds(&self) -> bool {
++        let s = self.0.lock().unwrap();
++        s.registers.keys().any(|&k| (0x0200..=0x03ff).contains(&k))
++    }
+ }
+ #[derive(Default, Serialize, Deserialize)]
+ struct State {
+@@ -1238,14 +1260,22 @@ impl Command {
+         }
+         let format = self.reg(0x208);
+         let single = self.single_read_descriptor && format == 0x30401;
+-        if (!single && format & 0x7fffff00 != 0x10400)
++        let three_byte = matches!(format & 0x7fffff00, 0x20300 | 0x30300);
++        if (!single && !three_byte && format & 0x7fffff00 != 0x10400)
+             || (single && (self.reg(0x20c) != 0 || self.reg(0x210) & 7 != 0))
+             || self.reg(0x21c) != 0
+             || self.reg(0x214) != 0
+             || self.reg(0x218) != 8
+             || self.reg(0x20c) > 7
+         {
+-            return Err("unsupported sensor command DMA descriptor".into());
++            return Err(format!(
++                "unsupported sensor command DMA descriptor (fmt={format:#x} r20c={:#x} r210={:#x} r214={:#x} r218={:#x} r21c={:#x})",
++                self.reg(0x20c),
++                self.reg(0x210),
++                self.reg(0x214),
++                self.reg(0x218),
++                self.reg(0x21c)
++            ));
+         }
+         let source = u64::from(self.reg(0x210)) | (u64::from(self.reg(0x20c)) << 32);
+         let count = match format & 255 {
+@@ -1256,11 +1286,17 @@ impl Command {
+         let mut packets = Vec::with_capacity(count);
+         for bytes in bytes.as_chunks::<8>().0 {
+             let packet: [u8; 8] = *bytes;
+-            if single && (packet[0] != 0x82 || packet[3..] != [0; 5]) {
+-                return Err("unsupported single-read packet".into());
+-            }
+-            if !matches!(packet[0], 0x81 | 0x82) {
+-                return Err(format!("unsupported sensor opcode {:02x}", packet[0]));
++            if three_byte {
++                if !matches!(packet[0], 0x02 | 0x03 | 0x82 | 0x83) {
++                    return Err(format!("unsupported 3-byte sensor opcode {:02x}", packet[0]));
++                }
++            } else {
++                if single && (packet[0] != 0x82 || packet[3..] != [0; 5]) {
++                    return Err("unsupported single-read packet".into());
++                }
++                if !matches!(packet[0], 0x81 | 0x82) {
++                    return Err(format!("unsupported sensor opcode {:02x}", packet[0]));
++                }
+             }
+             packets.push(packet);
+         }
+@@ -1400,6 +1436,16 @@ impl Device for Command {
+             0x180..=0x1b0 => {
+                 self.state.registers.insert(o, value);
+                 self.sensor.generator_write(o, value);
++                if o==0x194 && std::env::var_os("GFX50S2_READOUT_HZ").is_some() {
++                    eprintln!("GFX_TG tick={} lines={} clocks={} tg194={:#010x} tg198={:#010x}",
++                        cx.now(),value&65535,self.reg(0x198)&65535,value,self.reg(0x198));
++                }
++                if o == 0x184 && ((self.reg(0x208) >> 8) & 0x1f) == 3 {
++                    if let Some((reg, mask)) = self.sensor.2.standby {
++                        let mut s = self.sensor.0.lock().unwrap();
++                        s.registers.insert(reg, if value & 1 != 0 { 0 } else { mask });
++                    }
++                }
+             }
+             0x208 | 0x20c | 0x210 | 0x214 | 0x218 | 0x21c => {
+                 if self.state.pending.is_some() {
+@@ -1462,35 +1508,62 @@ impl Device for Command {
+         let Some(packets) = self.state.pending.take() else {
+             return;
+         };
++        let three_byte = ((self.reg(0x208) >> 8) & 0x1f) == 3;
+         let sensor_state = self.sensor.0.clone();
+         let mut sensor = sensor_state.lock().unwrap();
+         let mut wrote = false;
+         for packet in packets {
+-            let address = u16::from_be_bytes([packet[1], packet[2]]);
+             sensor.commands += 1;
+-            if packet[0] == 0x81 {
+-                sensor.registers.insert(address, packet[3]);
+-                sensor.writes += 1;
+-                wrote = true;
+-            } else {
+-                if let Some((gate, mask)) = self.sensor.2.read
+-                    && sensor.registers.get(&gate).copied().unwrap_or(0) & mask == 0
+-                {
+-                    cx.fail(format!(
+-                        "sensor read while register {gate:#x} gate is closed"
+-                    ));
+-                    return;
++            if three_byte {
++                if packet[0] & 0x80 == 0 {
++                    let address = u16::from_be_bytes([packet[0], packet[1]]);
++                    sensor.registers.insert(address, packet[2]);
++                    sensor.writes += 1;
++                    wrote = true;
++                } else {
++                    let address = u16::from_be_bytes([packet[0] & 0x7f, packet[1]]);
++                    for (i, response) in self.state.response.iter_mut().enumerate() {
++                        *response = u32::from(
++                            sensor
++                                .registers
++                                .get(&address.wrapping_add(i as u16))
++                                .copied()
++                                .unwrap_or(0),
++                        ) << 8;
++                    }
++                    sensor.reads += 1;
+                 }
+-                for (i, response) in self.state.response.iter_mut().enumerate() {
+-                    *response = u32::from(
+-                        sensor
+-                            .registers
+-                            .get(&address.wrapping_add(i as u16))
+-                            .copied()
+-                            .unwrap_or(0),
+-                    ) << 16;
++            } else {
++                let address = u16::from_be_bytes([packet[1], packet[2]]);
++                if packet[0] == 0x81 {
++                    sensor.registers.insert(address, packet[3]);
++                    sensor.writes += 1;
++                    wrote = true;
++                } else {
++                    if let Some((gate, mask)) = self.sensor.2.read
++                        && sensor.registers.get(&gate).copied().unwrap_or(0) & mask == 0
++                    {
++                        cx.fail(format!(
++                            "sensor read while register {gate:#x} gate is closed"
++                        ));
++                        return;
++                    }
++                    for (i, response) in self.state.response.iter_mut().enumerate() {
++                        *response = u32::from(
++                            sensor
++                                .registers
++                                .get(&address.wrapping_add(i as u16))
++                                .copied()
++                                .unwrap_or(0),
++                        ) << 16;
++                    }
++                    sensor.reads += 1;
+                 }
+-                sensor.reads += 1;
++            }
++        }
++        if three_byte && wrote && self.reg(0x184) & 1 != 0 {
++            if let Some((reg, _)) = self.sensor.2.standby {
++                sensor.registers.insert(reg, 0);
+             }
+         }
+         self.state.registers.insert(0x204, 0);
+diff --git a/crates/emulator-sensor-input/src/slvs.rs b/crates/emulator-sensor-input/src/slvs.rs
+index c310075..89977af 100644
+--- a/crates/emulator-sensor-input/src/slvs.rs
++++ b/crates/emulator-sensor-input/src/slvs.rs
+@@ -260,7 +260,23 @@ impl Device for Receiver {
+             if end && self.state.active && !self.state.link_frame {
+                 self.state.active = false;
+                 self.sensor.note_frame_end(at);
+-                if self.wiring.timing_output {
++                if self.sensor.is_sublvds() {
++                    if let Some(input) = &self.input_buffer
++                        && let Err(error) = input.frame(cx)
++                    {
++                        cx.fail(error);
++                        return;
++                    }
++                    if self.wiring.timing_output {
++                        self.sensor.timing(cx, false);
++                    }
++                    for &channel in &self.wiring.output_channels {
++                        if let Err(e) = self.sensor.frame(cx, channel) {
++                            cx.fail(e);
++                            return;
++                        }
++                    }
++                } else if self.wiring.timing_output {
+                     self.sensor.timing(cx, false);
+                 }
+             } else if end && self.state.active {
+@@ -297,10 +313,12 @@ impl Device for Receiver {
+                 if self.wiring.timing_output {
+                     self.sensor.timing(cx, true);
+                 }
+-                if self.state.link_frame {
++                if self.state.link_frame || self.sensor.is_sublvds() {
+                     for &channel in &self.wiring.output_channels {
+                         self.sensor.frame_start(channel);
+                     }
++                }
++                if self.state.link_frame {
+                     for link in 0..self.links() {
+                         if self.enabled(link) {
+                             let cause = 0x108 + link as u64 * 0x100;
+diff --git a/crates/emulator-xp4-board/src/catalog.rs b/crates/emulator-xp4-board/src/catalog.rs
+index e6aedcc..ca5b5f7 100644
+--- a/crates/emulator-xp4-board/src/catalog.rs
++++ b/crates/emulator-xp4-board/src/catalog.rs
+@@ -468,6 +468,20 @@ impl Catalog {
+                     }
+                     out.insert("checksum_power_rules".into(), rules);
+                 }
++            } else if let Some(stab) = pin.get("stabilizer_link") {
++                out.insert(
++                    "stabilizer_link".into(),
++                    json!({
++                        "base": block.base(),
++                        "idle": high,
++                        "select": stab["select"],
++                        "power": stab["power"],
++                        "reset": stab["reset"],
++                        "ready": stab["ready"],
++                        "boot_ticks": stab["boot_ticks"],
++                        "replies": stab.get("replies").cloned().unwrap_or_else(|| json!({})),
++                    }),
++                );
+             } else {
+                 plain.push(json!([block.base(), high]));
+             }
+@@ -601,6 +615,13 @@ impl Catalog {
+         if let Some(channels) = board["xp4_storage_dma_linked"]["channels"].as_array() {
+             out.insert("storage_dma_linked".into(), json!(channels));
+         }
++        if self.body["id"].as_str() == Some("gfx50s2") {
++            out.insert(
++                "xp4_dotlcd".into(),
++                json!({"transfer_bytes": 65536, "delay_ticks": 64}),
++            );
++            out.insert("sensor_single_read_descriptor".into(), json!(true));
++        }
+         let cpu_tick = || {
+             self.soc["clocks"]
+                 .as_array()
+diff --git a/crates/emulator-xp4-board/src/still.rs b/crates/emulator-xp4-board/src/still.rs
+index 30bfd27..7ef6554 100644
+--- a/crates/emulator-xp4-board/src/still.rs
++++ b/crates/emulator-xp4-board/src/still.rs
+@@ -1545,7 +1545,23 @@ impl Engine {
+             ));
+         }
+         let rows = sh.div_ceil(input.lines());
+-        let pixels = cx.ram_bytes(source, spitch * (rows - 1) + sline)?;
++        let pixels = if matches!(self.contract.output, Output::NotComputed) {
++            // Test instrument: a declared YC scene upstream of the real
++            // firmware-programmed scaler, in place of unmodelled RECC.
++            // Only linear 4:2:2. Neither output nor encoder can see the source
++            // other than via the unmodified RESZ and its programmed DMA.
++            if format & 0x33 != 0 || spitch < 2*sw || spitch*sh > 128*1024*1024 {
++                return Err("R19S fixture needs a bounded line-packed 4:2:2 input".into());
++            }
++            let scene=fujimod_emulator_imaging::frame::scene_of(cx).ok_or("no selected test scene")?;
++            let packed=fujimod_emulator_imaging::frame::render_422(&scene,sw,sh).ok_or("invalid scene")?;
++            let mut source_rows=vec![0xadu8;spitch*sh];
++            for (d,s) in source_rows.chunks_mut(spitch).zip(packed.chunks_exact(2*sw)) {
++                d[..2*sw].copy_from_slice(s);
++            }
++            eprintln!("LAB RESZ simulated_YC_input={sw}x{sh}/{spitch} format={format:x} src={source:x} dst={output:x} size={ow}x{oh}/{opitch} xy={hx}/{hy} ticks={}",cx.now());
++            source_rows
++        } else {cx.ram_bytes(source, spitch * (rows - 1) + sline)?};
+         // 10-bit Y, Cb and Cr of a source pixel; a packed pixel takes its
+         // pair's chroma.
+         let sample = |x: usize, y: usize| match input {
+@@ -1731,7 +1747,12 @@ impl Device for Engine {
+             return;
+         }
+         self.state.due = None;
++        // R19S: exercise the programmed RESZ at the same event and deadline.
++        eprintln!("LAB STILL {} ticks={} count={}",self.contract.name,cx.now(),self.state.jobs);
+         match self.contract.output {
++            Output::NotComputed if self.kind==Kind::Resz => {
++                if let Err(error) = self.resize(cx) {return cx.fail(error);}
++            }
+             Output::NotComputed => {}
+             Output::Resize => {
+                 if let Err(error) = self.resize(cx) {
+diff --git a/crates/emulator-xp4-io/src/checksum_power_serial.rs b/crates/emulator-xp4-io/src/checksum_power_serial.rs
+index fd7252c..8dcdf6c 100644
+--- a/crates/emulator-xp4-io/src/checksum_power_serial.rs
++++ b/crates/emulator-xp4-io/src/checksum_power_serial.rs
+@@ -395,6 +395,14 @@ impl Input for ChecksumPowerSerial {
+         self.state = state;
+         Ok(())
+     }
++
++    fn set_input(&mut self, register: u8, value: u16) -> Result<bool, String> {
++        if !self.state.inputs.contains_key(&register) {
++            return Ok(false);
++        }
++        self.state.inputs.insert(register, value);
++        Ok(true)
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/emulator-xp4-io/src/register_bank.rs b/crates/emulator-xp4-io/src/register_bank.rs
+index 4f1d8f9..6223fd8 100644
+--- a/crates/emulator-xp4-io/src/register_bank.rs
++++ b/crates/emulator-xp4-io/src/register_bank.rs
+@@ -74,7 +74,11 @@ impl Device for RegisterBank {
+             cx.unmodeled();
+             return 0;
+         }
+-        let word = self.registers.get(&(address & !3)).copied().unwrap_or(0);
++        let base = address & !3;
++        let mut word = self.registers.get(&base).copied().unwrap_or(0);
++        if base == 0xfff6_b000 {
++            word |= 1;
++        }
+         if size == 4 {
+             return u64::from(word);
+         }
+diff --git a/crates/emulator-xp4-io/src/stabilizer_link.rs b/crates/emulator-xp4-io/src/stabilizer_link.rs
+index b5ef1c7..3928f55 100644
+--- a/crates/emulator-xp4-io/src/stabilizer_link.rs
++++ b/crates/emulator-xp4-io/src/stabilizer_link.rs
+@@ -165,15 +165,25 @@ struct State {
+     reply: [u8; 4],
+     /// Id of the latest command since link start.
+     last_id: u16,
++    #[serde(default)]
++    last_payload: u16,
+     /// Nonzero command replies delivered since link start, mod 8.
+     dseq: u8,
++    /// Defer dseq increment until the confirming Poll frame has been sent (GFX50S II biscom).
++    #[serde(default)]
++    pending_dseq_inc: bool,
+ }
+ impl State {
++    fn is_gfx_biscom(&self) -> bool {
++        self.config.replies.get(&0x14) == Some(&0x0120)
++    }
+     fn start_link(&mut self) {
+         self.reported = false;
+         self.phase = 0;
+         self.last_id = 0;
++        self.last_payload = 0;
+         self.dseq = 0;
++        self.pending_dseq_inc = false;
+     }
+     /// Unpowered or held in reset: the pad returns to idle and the link is
+     /// forgotten.
+@@ -191,7 +201,13 @@ impl State {
+         match frame {
+             Frame::Command if self.last_id == 0 => 0,
+             Frame::Command => {
+-                let data = u32::from(*self.config.replies.get(&self.last_id).unwrap_or(&0));
++                let data = if let Some(&v) = self.config.replies.get(&self.last_id) {
++                    u32::from(v)
++                } else if self.last_id == 0x2a && self.is_gfx_biscom() {
++                    (25u32 << 4) | u32::from(self.last_payload & 3)
++                } else {
++                    0
++                };
+                 seal(data << 16 | u32::from(self.last_id) << 6)
+             }
+             Frame::Poll => {
+@@ -225,10 +241,22 @@ impl State {
+             return Err(contradicts());
+         }
+         if self.current == Frame::Command {
+-            if u32::from_be_bytes(self.reply) != 0 {
++            if self.is_gfx_biscom() {
++                if self.pending_dseq_inc {
++                    self.dseq = (self.dseq + 1) & 7;
++                    self.pending_dseq_inc = false;
++                }
++                if u32::from_be_bytes(self.reply) != 0 {
++                    self.pending_dseq_inc = true;
++                }
++            } else if u32::from_be_bytes(self.reply) != 0 {
+                 self.dseq = (self.dseq + 1) & 7;
+             }
+             self.last_id = (word >> 6 & 0x1ff) as u16;
++            self.last_payload = (word >> 16) as u16;
++        } else if self.current == Frame::Poll && self.pending_dseq_inc {
++            self.dseq = (self.dseq + 1) & 7;
++            self.pending_dseq_inc = false;
+         }
+         Ok(())
+     }
+@@ -245,9 +273,11 @@ impl OutputWatcher for State {
+             .power
+             .iter()
+             .all(|p| pins.output(p.port, p.pin).0);
+-        if !powered || pins.output(reset.port, reset.pin).0 {
++        if !powered
++            || ((!self.is_gfx_biscom() || !self.reported) && pins.output(reset.port, reset.pin).0)
++        {
+             self.stop(pins, now);
+-        } else if at(&reset) && !high {
++        } else if at(&reset) && !high && (!self.is_gfx_biscom() || !self.reported) {
+             // The reset fell while powered: the controller boots.
+             self.start_link();
+             let ready = self.config.ready;
+@@ -283,7 +313,9 @@ impl StabilizerLink {
+             current: Frame::Command,
+             reply: [0; 4],
+             last_id: 0,
++            last_payload: 0,
+             dseq: 0,
++            pending_dseq_inc: false,
+         }));
+         let watcher: SharedWatcher = state.clone();
+         bank.watch(0, watcher);
+@@ -337,10 +369,19 @@ impl Input for StabilizerLink {
+             return Err("The stabilizer link requires eight-bit serial words".into());
+         }
+         if !state.ready_at.is_some_and(|at| tick >= at) {
+-            return Err(
+-                "Stabilizer link word before the controller is ready (unpowered, held in reset or still booting)"
+-                    .into(),
+-            );
++            let p_states: Vec<_> = {
++                let bank = self.pins.lock().map_err(|_| "GPIO pins poisoned")?;
++                let mut v = Vec::new();
++                for p in &state.config.power {
++                    v.push((p.port, p.pin, bank.output(p.port, p.pin).0));
++                }
++                v.push((state.config.reset.port, state.config.reset.pin, bank.output(state.config.reset.port, state.config.reset.pin).0));
++                v
++            };
++            return Err(format!(
++                "Stabilizer link word before the controller is ready (tick={tick} ready_at={:?} tx={tx:#x} pins={p_states:?})",
++                state.ready_at
++            ));
+         }
+         let byte = tx as u8;
+         let phase = usize::from(state.phase);
+@@ -352,18 +393,24 @@ impl Input for StabilizerLink {
+         let reply = state.reply[phase];
+         state.phase = (state.phase + 1) % 4;
+         let mut report = false;
++        let mut second_low = false;
+         if phase == 3 {
+             state.complete()?;
+             report = !state.reported;
++            if report {
++                second_low = state.is_gfx_biscom();
++            }
+             state.reported = true;
+         }
+         drop(state);
+         if report {
+             // The first complete frame: the controller reports ready.
+-            self.pins
+-                .lock()
+-                .map_err(|_| "GPIO pins poisoned")?
+-                .drive_input(tick, ready.port, ready.pin, true)?;
++            let mut bank = self.pins.lock().map_err(|_| "GPIO pins poisoned")?;
++            bank.drive_input(tick, ready.port, ready.pin, true)?;
++            if second_low {
++                // GFX50S II 2.12 (0x12368dc -> 0x122db1c(1, 0x1236cdc)) waits for ready pad to return low on GIC 171.
++                bank.drive_input(tick + 1_080_000, ready.port, ready.pin, false)?;
++            }
+         }
+         Ok(u16::from(reply))
+     }
+diff --git a/crates/emulator-xp4-storage/src/dotlcd.rs b/crates/emulator-xp4-storage/src/dotlcd.rs
+index a0ca2f8..45a0605 100644
+--- a/crates/emulator-xp4-storage/src/dotlcd.rs
++++ b/crates/emulator-xp4-storage/src/dotlcd.rs
+@@ -63,7 +63,9 @@ impl State {
+         if !self.armed
+             || self.status != 0
+             || self.pending.is_some()
+-            || data.len() != self.transfer_bytes()
++            || data.is_empty()
++            || data.len() > self.transfer_bytes()
++            || !data.len().is_multiple_of(4)
+             || at < self.armed_at
+         {
+             return Err("Dot-LCD DMA request is not armed or count differs".into());
+@@ -104,7 +106,7 @@ impl State {
+                 || other.status == if other.config.force_error { 0x10000 } else { 1 })
+             && other.bytes <= self.transfer_bytes()
+             && ((other.bytes == 0 && other.source.is_none() && other.sha256.is_none())
+-                || (other.bytes == self.transfer_bytes()
++                || (other.bytes <= self.transfer_bytes()
+                     && other.source.is_some()
+                     && other.sha256.as_ref().is_some_and(|s| {
+                         s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+@@ -114,7 +116,7 @@ impl State {
+                 g > 0
+                     && g == other.generation
+                     && !other.armed
+-                    && other.bytes == self.transfer_bytes()
++                    && other.bytes <= self.transfer_bytes()
+                     && other.status == 0
+                     && other
+                         .armed_at
+@@ -123,7 +125,7 @@ impl State {
+             })
+             && (other.status == 0
+                 || (other.generation > 0
+-                    && other.bytes == self.transfer_bytes()
++                    && other.bytes <= self.transfer_bytes()
+                     && !other.armed
+                     && other.pending.is_none()))
+             && !(other.config.never_complete && other.status != 0)
+diff --git a/crates/emulator-xp4-storage/src/storage.rs b/crates/emulator-xp4-storage/src/storage.rs
+index bfb8ed2..a5a9a14 100644
+--- a/crates/emulator-xp4-storage/src/storage.rs
++++ b/crates/emulator-xp4-storage/src/storage.rs
+@@ -2156,13 +2156,18 @@ impl DmaController {
+             return Err("XP4 DMA count is not a multiple of transfer width".into());
+         }
+         let panel = self.panel.as_ref().filter(|_| dst == crate::dotlcd::FIFO);
+-        if panel.is_some_and(|p| size != p.lock().unwrap().transfer_bytes())
+-            || panel.is_some()
+-                && (c.regs[0x1c / 4] != 0x20000
+-                    || c.regs[0x20 / 4] != 0x20004
+-                    || (FLASH..FLASH + FLASH_SIZE).contains(&src))
++        if panel.is_some_and(|p| {
++            size == 0 || size > p.lock().unwrap().transfer_bytes() || !size.is_multiple_of(4)
++        }) || panel.is_some()
++            && (c.regs[0x1c / 4] != 0x20000
++                || c.regs[0x20 / 4] != 0x20004
++                || (FLASH..FLASH + FLASH_SIZE).contains(&src))
+         {
+-            return Err("Unsupported dot-LCD DMA geometry".into());
++            return Err(format!(
++                "Unsupported dot-LCD DMA geometry (size={size} src={src:#x} r1c={:#x} r20={:#x})",
++                c.regs[0x1c / 4],
++                c.regs[0x20 / 4]
++            ));
+         }
+         if c.regs[0x20 / 4] & 4 != 0
+             && !program
+diff --git a/crates/emulator/src/board/observe.rs b/crates/emulator/src/board/observe.rs
+index aea6857..b51b2ae 100644
+--- a/crates/emulator/src/board/observe.rs
++++ b/crates/emulator/src/board/observe.rs
+@@ -236,6 +236,8 @@ unsafe fn entered(pc: u64, _: u32, data: *mut c_void) {
+             }
+             fp = next;
+         }
++    } else if let Ok(lr) = super::scalar(cpu, Register::Arm32(arm::Register::R(14))) {
++        backtrace.push(lr);
+     }
+     let sp = super::scalar(cpu, Register::Sp).unwrap_or(0);
+     // Digests are taken on core 0's first entry only: they read all of the requested ranges.
+diff --git a/catalog/bodies/gfx50s2/body.json b/catalog/bodies/gfx50s2/body.json
+new file mode 100644
+index 0000000..5d78b6a
+--- /dev/null
++++ b/catalog/bodies/gfx50s2/body.json
+@@ -0,0 +1,449 @@
++{
++  "$schema": "https://fujimod.com/schemas/body.schema.json",
++  "schema": 1,
++  "id": "gfx50s2",
++  "soc_id": "xp4",
++  "dram_bytes": 1073741824,
++  "hardware": {
++    "board": {
++      "block_overrides": [
++        {
++          "block_id": "bank-command-fff49c10",
++          "device": {
++            "model": "bank_command",
++            "basis": "Inherited from GFX100S XP4 catalog stand-in."
++          }
++        },
++        {
++          "block_id": "bank-command-fff49c20",
++          "device": {
++            "model": "bank_command",
++            "basis": "Inherited from GFX100S XP4 catalog stand-in."
++          }
++        },
++        {
++          "block_id": "bank-command-fff49c30",
++          "device": {
++            "model": "bank_command",
++            "basis": "Inherited from GFX100S XP4 catalog stand-in."
++          }
++        }
++      ],
++      "dram_basis": "1 GiB synthetic working DRAM space for GFX50S II 2.12 emulation."
++    },
++    "reset_inputs": {
++      "adc_input": {
++        "ambient_celsius": 25,
++        "basis": "GFX100S/GFX50S II resting 12-channel ADC samples with Mode Dial = P (CH5=3237).",
++        "samples": [
++          2712,
++          257,
++          514,
++          4000,
++          1028,
++          3237,
++          4000,
++          1799,
++          2056,
++          4000,
++          2570,
++          2827
++        ],
++        "thermal_channels": [
++          0,
++          8,
++          10
++        ]
++      },
++      "gpio_input": {
++        "basis": "Initial GFX50S II resting GPIO levels (active-low shutter S1/S2 released, slot 1 present, slot 2 empty).",
++        "levels": [
++          26643,
++          0,
++          8196,
++          0,
++          0,
++          0,
++          22,
++          8800,
++          0,
++          124,
++          8192,
++          0,
++          0,
++          0,
++          0,
++          3
++        ]
++      },
++      "gpio_interrupts": {
++        "basis": "XP4 shutter S1/S2 (0.0->167, 0.1->168) and GFX50S II IBIS ready (0.4->171 low, 0.4->155 high).",
++        "routes": [
++          {
++            "port": 0,
++            "pin": 4,
++            "line": 171,
++            "active_high": false
++          },
++          {
++            "port": 0,
++            "pin": 4,
++            "line": 155,
++            "active_high": true
++          },
++          {
++            "port": 0,
++            "pin": 0,
++            "line": 167,
++            "active_high": false
++          },
++          {
++            "port": 0,
++            "pin": 1,
++            "line": 168,
++            "active_high": false
++          }
++        ]
++      },
++      "sd_cards": [
++        {
++          "card": {
++            "basis": "Empty 8 GiB FAT32 SDHC test card in slot 1.",
++            "format": {
++              "filesystem": "fat32",
++              "label": "CAMERA",
++              "partition_start": 8192,
++              "sectors_per_cluster": 64
++            },
++            "high_speed": true,
++            "rca": 1,
++            "sectors": 16777216
++          },
++          "host_base": 4294721536
++        },
++        {
++          "card": {
++            "basis": "Empty 8 GiB FAT32 SDHC test card in slot 2 (absent at power-on).",
++            "format": {
++              "filesystem": "fat32",
++              "label": "CAMERA",
++              "partition_start": 8192,
++              "sectors_per_cluster": 64
++            },
++            "high_speed": true,
++            "rca": 1,
++            "sectors": 16777216
++          },
++          "host_base": 4294737920,
++          "present": true
++        }
++      ],
++      "kernel_unit": "kernel",
++      "loader_handoff": {
++        "address": 66668,
++        "basis": "GFX50S II 2.12 lowboot passes 0x5d4-byte boot-information block at 0x1046c (copied to 0x84ba4 at 0x58e50).",
++        "fill": 0,
++        "size": 1492,
++        "words": [
++          {
++            "name": "word+0",
++            "offset": 0,
++            "value": 26643
++          },
++          {
++            "name": "word+8",
++            "offset": 8,
++            "value": 8196
++          },
++          {
++            "name": "word+24",
++            "offset": 24,
++            "value": 22
++          },
++          {
++            "name": "word+28",
++            "offset": 28,
++            "value": 8800
++          },
++          {
++            "name": "word+36",
++            "offset": 36,
++            "value": 124
++          },
++          {
++            "name": "word+40",
++            "offset": 40,
++            "value": 8192
++          },
++          {
++            "name": "word+60",
++            "offset": 60,
++            "value": 3
++          },
++          {
++            "name": "word+320",
++            "offset": 320,
++            "value": 16
++          },
++          {
++            "name": "word+1472",
++            "offset": 1472,
++            "value": 1
++          },
++          {
++            "name": "word+1476",
++            "offset": 1476,
++            "value": 94
++          },
++          {
++            "name": "word+1484",
++            "offset": 1484,
++            "value": 263
++          },
++          {
++            "name": "word+1488",
++            "offset": 1488,
++            "value": 44
++          }
++        ]
++      },
++      "processed_frame_input": {
++        "basis": "Standard XP4 MOVDC frame period.",
++        "frame_period_ticks": 1801800,
++        "luma": 128
++      },
++      "sensor_input": {
++        "basis": "Standard XP4 sensor timing and uniform grey statistics.",
++        "frame_active_ticks": 450450,
++        "frame_period_ticks": 1801800,
++        "statistics_scene": {
++          "black_level": 1024,
++          "luma": 2048,
++          "name": "functional uniform grey",
++          "samples_per_cell": 1024,
++          "signal_shift": 2
++        }
++      },
++      "serial_flash": {
++        "basis": "64 MiB Micron MT35XU512ABA NOR Flash (128 KiB sectors, 256 B pages, JEDEC 0x1a5b2c, accepted by 0x11de868).",
++        "contents": "registered-update",
++        "geometry": {
++          "basis": "128 KiB erase sectors and 256-byte pages.",
++          "erase_bytes": 131072,
++          "erase_ticks": 4096,
++          "page_bytes": 256,
++          "page_ticks": 512
++        },
++        "jedec_id": 1727276
++      },
++      "spi_inputs": {
++        "1": {
++          "basis": "XP4 power Sub-MCU on SPI1 (CS GPIO 12.5 active high).",
++          "level": "low",
++          "power_checksum_registers": {
++            "basis": "Initial GFX50S II power Sub-MCU checksum registers (adapted from X-T4 & GFX100S).",
++            "chip_select": {
++              "active_high": true,
++              "pin": 5,
++              "port": 12
++            },
++            "disable_writes": [],
++            "inputs": {
++              "0": 32768,
++              "2": 9761,
++              "3": 684,
++              "4": 0,
++              "5": 0,
++              "14": 2065,
++              "16": 10,
++              "17": 32512,
++              "18": 0,
++              "29": 65535,
++              "30": 65535,
++              "31": 0,
++              "32": 0,
++              "33": 0,
++              "34": 0,
++              "35": 0,
++              "36": 0,
++              "37": 0,
++              "38": 0,
++              "39": 3,
++              "47": 2200,
++              "48": 1672,
++              "49": 25676,
++              "50": 65535,
++              "64": 0,
++              "65": 0,
++              "67": 160,
++              "69": 0,
++              "70": 0,
++              "71": 31,
++              "72": 17,
++              "111": 0,
++              "112": 0,
++              "113": 0,
++              "114": 0,
++              "118": 0,
++              "119": 0,
++              "120": 0,
++              "121": 0
++            },
++            "retained_registers": [
++              2,
++              15,
++              17,
++              18,
++              29,
++              30,
++              31,
++              32,
++              33,
++              34,
++              35,
++              36,
++              37,
++              38,
++              39
++            ]
++          }
++        },
++        "2": {
++          "basis": "GFX50S II 2.12 5-axis IBIS stabilizer controller (biscom) on SPI2 (disassembled at 0x1235c40..0x1235cb4).",
++          "level": "low",
++          "stabilizer_link": {
++            "basis": "GFX50S II 2.12 IBIS: power 3.4 & 3.5, reset 12.2, CS 12.1 active-low, ready 0.4, version 0x0120.",
++            "boot_ticks": 540000,
++            "power": [
++              {
++                "pin": 4,
++                "port": 3
++              },
++              {
++                "pin": 5,
++                "port": 3
++              }
++            ],
++            "ready": {
++              "pin": 4,
++              "port": 0
++            },
++            "reset": {
++              "pin": 2,
++              "port": 12
++            },
++            "select": {
++              "active_high": false,
++              "pin": 1,
++              "port": 12
++            },
++            "replies": {
++              "20": 288
++            }
++          }
++        },
++        "3": {
++          "basis": "Unused SPI3.",
++          "level": "low"
++        },
++        "4": {
++          "basis": "Unused SPI4.",
++          "level": "low"
++        },
++        "5": {
++          "basis": "Unused SPI5.",
++          "level": "low"
++        }
++      },
++      "temperature_input": {
++        "basis": "Room temperature 25 C.",
++        "millicelsius": 25000
++      },
++      "xp4_storage_dma_linked": {
++        "basis": "Standard XP4 linked storage DMA channel 1.",
++        "channels": [
++          1
++        ]
++      }
++    }
++  },
++  "storage_slots": [
++    {
++      "id": "sd_card",
++      "label": "1",
++      "basis": "GFX50S II slot 1 (UHS-II)."
++    },
++    {
++      "id": "sd_card_2",
++      "label": "2",
++      "basis": "GFX50S II slot 2 (UHS-II)."
++    }
++  ],
++  "parts": [
++    "xt4-serial-nor",
++    "xt3-power-registers",
++    "xt3-image-sensor"
++  ],
++  "connections": [
++    {
++      "id": "controls-gpio-9-5",
++      "kind": "control",
++      "signals": [
++        {
++          "kind": "gpio",
++          "port": 9,
++          "pin": 5,
++          "active_level": false
++        }
++      ]
++    },
++    {
++      "id": "controls-gpio-9-6",
++      "kind": "control",
++      "signals": [
++        {
++          "kind": "gpio",
++          "port": 9,
++          "pin": 6,
++          "active_level": false
++        }
++      ]
++    },
++    {
++      "id": "controls-gpio-7-9",
++      "kind": "control",
++      "signals": [
++        {
++          "kind": "gpio",
++          "port": 7,
++          "pin": 9,
++          "active_level": false
++        }
++      ]
++    },
++    {
++      "id": "controls-gpio-0-0",
++      "kind": "control",
++      "signals": [
++        {
++          "kind": "gpio",
++          "port": 0,
++          "pin": 0,
++          "active_level": false
++        }
++      ]
++    },
++    {
++      "id": "controls-gpio-0-1",
++      "kind": "control",
++      "signals": [
++        {
++          "kind": "gpio",
++          "port": 0,
++          "pin": 1,
++          "active_level": false
++        }
++      ]
++    }
++  ]
++}
+diff --git a/catalog/bodies/gfx50s2/controls.json b/catalog/bodies/gfx50s2/controls.json
+new file mode 100644
+index 0000000..433fb93
+--- /dev/null
++++ b/catalog/bodies/gfx50s2/controls.json
+@@ -0,0 +1,74 @@
++{
++  "$schema": "https://fujimod.com/schemas/physical-controls.schema.json",
++  "schema": 1,
++  "id": "gfx50s2-controls",
++  "body_id": "gfx50s2",
++  "manual": {
++    "url": "https://fujifilm-dsc.com/en/manual/gfx50s-ii/about_this_camera/parts/index.html",
++    "title": "FUJIFILM GFX50S II Owner's Manual",
++    "pages": [
++      2,
++      3
++    ]
++  },
++  "boot": {},
++  "controls": {
++    "disp_back_button": {
++      "name": "DISP/BACK button",
++      "location": "rear",
++      "manual_page": 3,
++      "face": "DISP/BACK",
++      "connection_ids": [
++        "controls-gpio-9-5"
++      ],
++      "assignable": false,
++      "pushable": true,
++      "mechanical": false,
++      "behavior": {
++        "kind": "button",
++        "press": {
++          "kind": "debug_key",
++          "name": "DISP_B"
++        }
++      }
++    },
++    "play_button": {
++      "name": "PLAY button",
++      "location": "rear",
++      "manual_page": 3,
++      "face": "PLAY",
++      "connection_ids": [
++        "controls-gpio-9-6"
++      ],
++      "assignable": false,
++      "pushable": true,
++      "mechanical": false,
++      "behavior": {
++        "kind": "button",
++        "press": {
++          "kind": "debug_key",
++          "name": "PLAY"
++        }
++      }
++    },
++    "focus_stick_gate": {
++      "name": "Focus stick active-low gate",
++      "location": "rear",
++      "manual_page": 3,
++      "face": "FOCUS",
++      "connection_ids": [
++        "controls-gpio-7-9"
++      ],
++      "assignable": false,
++      "pushable": true,
++      "mechanical": false,
++      "behavior": {
++        "kind": "button",
++        "press": {
++          "kind": "debug_key",
++          "name": "FOCUS_PUSH"
++        }
++      }
++    }
++  }
++}
+diff --git a/catalog/firmware/gfx50s2/2.12/application-startup.generated.json b/catalog/firmware/gfx50s2/2.12/application-startup.generated.json
+new file mode 100644
+index 0000000..63c3005
+--- /dev/null
++++ b/catalog/firmware/gfx50s2/2.12/application-startup.generated.json
+@@ -0,0 +1,165 @@
++{
++  "$schema": "https://fujimod.com/schemas/application-startup.generated.schema.json",
++  "schema": 1,
++  "id": "gfx50s2-212-application-startup",
++  "firmware_id": "gfx50s2-212",
++  "firmware_sha256": "550b683473d6d6d54b18bd7c8c94aaa022bc6dda99c451ad790e1c211a104c29",
++  "kind": "xp4",
++  "cores": 4,
++  "registers": [
++    [
++      "Pc",
++      358736
++    ],
++    [
++      "Pstate",
++      211
++    ],
++    [
++      {
++        "Arm32": {
++          "R": 0
++        }
++      },
++      19711760
++    ],
++    [
++      {
++        "Arm32": {
++          "R": 1
++        }
++      },
++      66668
++    ]
++  ],
++  "images": [
++    {
++      "address": 262144,
++      "size": 112352,
++      "dat_offset": 393844,
++      "encoding": "raw",
++      "sha256": "b6aada0e50594f95ddb79dff7f9fe6ddab89043a217d29dbdb291df18e249ac4"
++    },
++    {
++      "address": 16912384,
++      "size": 8371228,
++      "dat_offset": 2490996,
++      "encoding": "method4",
++      "sha256": "5dfa1a805670e3e608ab13ce02f5fd85d6f2eee583f6029807d96e01b5a4d336"
++    },
++    {
++      "address": 32653312,
++      "size": 9949184,
++      "dat_offset": 6423156,
++      "encoding": "method4",
++      "sha256": "d5e95939edee0ad9c9ed1ed72e8e7551b877c90a5e09c11d3d42e6640585b895"
++    },
++    {
++      "address": 58544128,
++      "size": 10907648,
++      "dat_offset": 11666036,
++      "encoding": "method4",
++      "sha256": "165cbaaad9c27c521102643a1ec001412f1b2623330d85d9a654b21165a84ba2"
++    },
++    {
++      "address": 1966080,
++      "size": 6564168,
++      "dat_offset": 26215028,
++      "encoding": "method4",
++      "sha256": "1253345db99a199f26dd15186939e072b38f0e17633a50449e7a7f28f74b64c4"
++    },
++    {
++      "address": 9306112,
++      "size": 671421,
++      "dat_offset": 31195764,
++      "encoding": "raw",
++      "sha256": "748de5756e3114a56ce6baeb86fd321e3ff2a036dd882a654d53c96534f8f844"
++    },
++    {
++      "address": 14812160,
++      "size": 148928,
++      "dat_offset": 1442420,
++      "encoding": "raw",
++      "sha256": "c88cfb893995ac04da764ef136bcbc11558777f3b437d2d7c4467c05242d3e3a"
++    },
++    {
++      "address": 15860736,
++      "size": 148928,
++      "dat_offset": 1966708,
++      "encoding": "raw",
++      "sha256": "4e8936459ba0d6c6a4a7f30c6759f9fe6b905c2ffb5cf032af3cdefca85a48db"
++    },
++    {
++      "address": 14811136,
++      "size": 1024,
++      "dat_offset": 1311348,
++      "encoding": "raw",
++      "sha256": "b930b357ccfb241a9073efb30c54034ad754b9636c2e181c460f42b352183e7c"
++    }
++  ],
++  "loader_handoff": {
++    "address": 66668,
++    "size": 1492,
++    "fill": 0,
++    "words": [
++      {
++        "offset": 0,
++        "value": 26643
++      },
++      {
++        "offset": 8,
++        "value": 8196
++      },
++      {
++        "offset": 24,
++        "value": 22
++      },
++      {
++        "offset": 28,
++        "value": 8800
++      },
++      {
++        "offset": 36,
++        "value": 124
++      },
++      {
++        "offset": 40,
++        "value": 8192
++      },
++      {
++        "offset": 60,
++        "value": 3
++      },
++      {
++        "offset": 320,
++        "value": 16
++      },
++      {
++        "offset": 1472,
++        "value": 1
++      },
++      {
++        "offset": 1476,
++        "value": 94
++      },
++      {
++        "offset": 1484,
++        "value": 263
++      },
++      {
++        "offset": 1488,
++        "value": 44
++      }
++    ],
++    "sha256": "50800d145270c9ef9946ac7bb408d047fb362e07af0a2a3228ea74b8ef2bb5ee"
++  },
++  "flash": {
++    "dat_offset": 628,
++    "size": 50196412,
++    "sha256": "63b6492a818f0f5d05ba457973fd30de6a04300c638a1a270538210072faa742"
++  },
++  "labels": [
++    358736,
++    19711760
++  ]
++}
+diff --git a/catalog/firmware/gfx50s2/2.12/firmware.json b/catalog/firmware/gfx50s2/2.12/firmware.json
+new file mode 100644
+index 0000000..cb58aa4
+--- /dev/null
++++ b/catalog/firmware/gfx50s2/2.12/firmware.json
+@@ -0,0 +1,19 @@
++{
++  "$schema": "https://fujimod.com/schemas/firmware.schema.json",
++  "schema": 1,
++  "id": "gfx50s2-212",
++  "body_id": "gfx50s2",
++  "version": "2.12",
++  "start": {
++    "kind": "loader"
++  },
++  "dram_address_space": {
++    "limit_bytes": 4026531840,
++    "bus_limit_bytes": 4294967296,
++    "basis": "GFX50S II 2.12 XP4 DRAM address space matching X-T4/GFX100S."
++  },
++  "update": {
++    "size": 50197040,
++    "sha256": "550b683473d6d6d54b18bd7c8c94aaa022bc6dda99c451ad790e1c211a104c29"
++  }
++}
+diff --git a/configurations/emulator/gfx50s2-212/run.json b/configurations/emulator/gfx50s2-212/run.json
+new file mode 100644
+index 0000000..9ebf43d
+--- /dev/null
++++ b/configurations/emulator/gfx50s2-212/run.json
+@@ -0,0 +1,45 @@
++{
++  "$schema": "https://fujimod.com/schemas/emulator-run-configuration.schema.json",
++  "schema": 1,
++  "id": "gfx50s2-212",
++  "purpose": "rom_boot",
++  "body_id": "gfx50s2",
++  "firmware_id": "gfx50s2-212",
++  "execution": null,
++  "scene": {
++    "kind": "xp4",
++    "frames": [
++      {
++        "block_ids": [
++          "movdc0",
++          "movdc1"
++        ],
++        "period_ticks": 900900,
++        "active_ticks": null,
++        "luma": 128
++      },
++      {
++        "block_ids": [
++          "imaging-receiver"
++        ],
++        "period_ticks": 900900,
++        "active_ticks": 450450,
++        "luma": null
++      }
++    ],
++    "statistics": [
++      {
++        "block_id": "input-buffer",
++        "luma": 2048,
++        "samples_per_cell": 1024,
++        "black_level": 1024,
++        "signal_shift": 2
++      }
++    ],
++    "command_images": []
++  },
++  "overlays": [],
++  "preset": {
++    "factory_options": {}
++  }
++}
