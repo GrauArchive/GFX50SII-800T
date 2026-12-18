@@ -1,0 +1,66 @@
+{
+  "verified_on": "2026-12-18",
+  "host": "Apple Silicon macOS 27.2.1",
+  "cargo": "1.100.1",
+  "input": "synthetic colour bars and virtual controls",
+  "build": "pinned offline checkout and patched Cargo release",
+  "upstream": "093d258828ea5d9e388f7f08c9e5d95a998b2b00",
+  "patch_sha256": "eab1b27adf01760358d11b1791a610460da3ea4a837b4f47b4c174cf11c82ec8",
+  "scenes": {
+    "halo": {
+      "mode": "R23 RC1",
+      "requested_ms": 84950,
+      "cpu_backend": "dynarmic",
+      "instructions": [
+        1151670361,
+        896797317,
+        87298023,
+        2451046617
+      ],
+      "screen_size": [
+        1024,
+        864
+      ],
+      "screen_sha256": "3953762663012656ef36aa502688aed042aa55cd5ee1eba686a76338e7507956",
+      "images_loaded": 11,
+      "input_events": 134
+    },
+    "film": {
+      "mode": "R23 RC1",
+      "requested_ms": 47450,
+      "cpu_backend": "dynarmic",
+      "instructions": [
+        658159173,
+        426782839,
+        74948118,
+        1088232700
+      ],
+      "screen_size": [
+        1024,
+        864
+      ],
+      "screen_sha256": "ef8694cf35300cd7ee2ac60581201761bf804b75305260c318917396bfc47584",
+      "images_loaded": 11,
+      "input_events": 56
+    },
+    "menu": {
+      "mode": "stock",
+      "requested_ms": 31500,
+      "cpu_backend": "dynarmic",
+      "instructions": [
+        422048485,
+        217572567,
+        63456012,
+        530224343
+      ],
+      "screen_size": [
+        1024,
+        864
+      ],
+      "screen_sha256": "ae19e7592a510090e2ea6d7456f3bc38026287db5baa1b10b25d4b30e8116282",
+      "images_loaded": 10,
+      "input_events": 24
+    }
+  },
+  "scope": "Application preloads only. No physical camera or SD boot test. Screen hashes identify this run, not a universal pass condition."
+}
