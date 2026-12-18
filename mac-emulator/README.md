@@ -1,0 +1,84 @@
+# 在 Mac 上打开一台虚拟 GFX50S II
+
+先用原厂 2.12 看中文菜单，再加上下载的 R23 试机包，对照胶片模拟和拍摄设置。全程用虚拟按键，不需要相机、插卡或机身备份。
+
+本目录是 [FujiMod](https://github.com/justjake/fujimod) 的 GFX50S II 适配源码、补丁和本地启动器。四核 XP4 使用 Dynarmic 运行。脚本按时间发送摇杆和按键事件，最后保存一张 PNG 和一份运行记录。**当前为脚本回放，未提供可以实时点击相机的图形界面。**
+
+## 准备
+
+- Apple Silicon Mac，使用原生 arm64 终端。Python 3.9+、Git、Apple 开发工具（Clang、Swift、macOS SDK）、Rust 与 Cargo、CMake、Ninja、Boost 头文件。给构建和临时输出预留数 GB 空间。
+- 第一次构建需要联网取得上游源码与依赖。若已准备好同版本 Git 仓库、全部子模块和 Cargo 缓存，见下方离线命令。
+- 用于运行的 **GFX50S II 2.12** 原厂文件须自行取得并确认有权使用。请先阅读[厂商固件页面及许可](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx50s-ii/)与[项目来源说明](../NOTICE.md)。脚本不自动下载固件。
+- 所有输入、构建目录和输出目录都请放在本地磁盘。**不要选相机存储卡或接入真实机身**。启动器拒绝常用的外接卷和设备路径。
+
+## 1　构建一次
+
+以下命令都在仓库根目录执行。先检查工具是否齐全。若使用 Homebrew 管理工具，可按需安装缺少的 CMake、Ninja 和 Boost。Rust 请使用近期稳定工具链。
+
+```sh
+uname -m
+python3 -V
+git --version
+xcrun --find clang
+swift --version
+cargo --version
+cmake --version
+ninja --version
+python3 -IB mac-emulator/build.py
+```
+
+构建脚本按 [pin.json](pin.json) 取得指定版本，在独立目录应用 [GFX50S II 适配补丁](patches/gfx50s2-212.patch)，核对 18 个文件后用 Cargo 锁定依赖编译。成功后生成 `mac-emulator/build/fujimod-emulator` 和 `build.json`。不修改已有的上游仓库。
+
+如需指定 Boost 位置，让 `BOOST_ROOT` 指向含 `boost/` 或 `include/boost/` 的目录。若编译占用过高可加 `--jobs 2`。已经存在的输出目录不会被覆盖，重试请用新的 `--out`，运行时配套指定 `--build`。
+
+已有完整上游仓库与本地缓存时，可**改用**下面这条命令。只检查源码和补丁可附加 `--prepare-only`，此时不会生成可执行程序。
+
+```sh
+python3 -IB mac-emulator/build.py --offline --source "/path/to/fujimod"
+```
+
+## 2　看原厂中文菜单
+
+默认位置编译完成后，可以在本地运行 `zsh mac-emulator/demo.command`，在弹窗里选「原厂菜单」和原厂文件。也可以直接复制下面的命令，替换引号里的路径。
+
+```sh
+python3 -IB mac-emulator/run.py \
+  --dat "/path/to/GXUP0005.DAT" \
+  --scene menu --out runs/stock-menu
+```
+
+脚本从一份全新的虚拟设置启动，选择简体中文，跳过初始设置，进入图像质量菜单。彩条是模拟输入。运行结束打开 `runs/stock-menu/screen.png`，对照 `report.json` 中的四核指令计数、模拟按键时刻、镜像摘要与截图尺寸。每次换一个新的输出目录。
+
+## R23
+
+若已有[R23 RC1 试机 ZIP](../RELEASE.md)，可在弹窗里选「800T 选表」或「光晕开关」，或运行以下命令。将试机 ZIP 放到本地项目根目录，或将下方文件名改成它的完整路径。这两条仿真命令仍需原厂 DAT。不要把 GitHub 下载的源码 ZIP 传给 `--r23`。
+
+```sh
+python3 -IB mac-emulator/run.py \
+  --dat "/path/to/GXUP0005.DAT" --r23 GFX50SII-2.12-R23-800T-RC1.zip \
+  --scene film --out runs/r23-film
+
+python3 -IB mac-emulator/run.py \
+  --dat "/path/to/GXUP0005.DAT" --r23 GFX50SII-2.12-R23-800T-RC1.zip \
+  --scene halo --out runs/r23-halo
+```
+
+| 场景 | 最后一屏应看到什么 |
+| --- | --- |
+| `language` | 首次启动的语言选择 |
+| `live` | 简体中文设置后的彩条取景 |
+| `menu` | 图像质量菜单 |
+| `film` | 滚轮中独立的 RA、Fc 和 8T，选框停在 CineStill 800T |
+| `halo` | 拍摄设置里的 800T 红色光晕，关、弱、中、强四档 |
+
+要多走几步，在命令末尾加 `--keys dddo`。以 `halo` 为起点时，这会把光标向下移动三次并确认。`u d l r` 对应上、下、左、右，`o` 确认，`b` 返回，`s` 半按，`q` 为 Q 键，`.` 等待一步。实际参数不含空格，最多 48 步。截图用于人工核对，进程正常退出不等于界面必然正确。
+
+## 仿真范围和隐私
+
+- 本次适配包含控制输入、机型和应用启动配置、XP4 外设、帧时序与 JPEG 观测。上游版本和修改清单见 [pin.json](pin.json)。计算时基可以影响快门行为，当前演示只操作菜单。
+- `images.py` 在本地检查输入，准备 64 MiB 合成 NOR、启动交接参数和虚拟卡，再预装应用段。原厂路径预装 10 段，R23 路径预装 11 段。需要原厂文件 `GXUP0005.DAT` 共 50,197,040 字节，SHA-256 为 `550b683473d6d6d54b18bd7c8c94aaa022bc6dda99c451ad790e1c211a104c29`。
+- 这里没有执行真实的 SD 冷启动、物理 DDR 初始化、镜头动作或传感器曝光。界面可运行不证明实机安全，也不证明照片中的光晕效果。完整夜景回放的输入和私有拍摄测试环境不在本仓库。
+- 运行时临时镜像位于新建输出目录内。正常退出后清理。`--keep` 会额外保存 `private.snap`，中断进程也可能留下临时文件。它们包含固件内容，**不要上传到 GitHub 或附在 Issue 里**。排错请仅提供系统版本、场景名和删除本机路径后的报错。
+- 若编译或 JIT 运行被系统策略阻止，先停在电脑端排查工具链和本地权限。不要为运行示例关闭系统安全保护。
+
+[验证记录](../docs/TESTING.md) · [上游许可证](LICENSE) · [回首页](../README.md)

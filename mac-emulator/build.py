@@ -1,0 +1,117 @@
+"""Build the FujiMod GFX50S II research fork locally. Does not take any camera files."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+PIN = json.loads((HERE / 'pin.json').read_bytes())
+PATCH = HERE / 'patches/gfx50s2-212.patch'
+REV = '093d258828ea5d9e388f7f08c9e5d95a998b2b00'
+URL = 'https://github.com/justjake/fujimod.git'
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run(args, cwd, env):
+    subprocess.run([str(x) for x in args], check=True, cwd=cwd, env=env)
+
+
+def archive(src, revision, dest, env):
+    obj = subprocess.check_output(['git','rev-parse','--verify',revision+'^{commit}'], cwd=src, env=env)
+    need(obj.decode().strip()==revision, 'Missing pinned commit '+revision)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=dest.parent) as data:
+        subprocess.run(['git','archive','--format=tar',revision],cwd=src,stdout=data,check=True,env=env)
+        data.seek(0)
+        subprocess.run(['/usr/bin/tar','-xf','-'],cwd=dest,stdin=data,check=True,env=env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source',type=Path,help='existing upstream clone with all pinned submodules')
+    parser.add_argument('--out',type=Path,default=HERE/'build',help='a NEW output directory')
+    parser.add_argument('--offline',action='store_true',help='reuse Git & Cargo caches, no downloads')
+    parser.add_argument('--jobs',type=int,default=6)
+    parser.add_argument('--prepare-only',action='store_true',help='verify source and patch only')
+    args=parser.parse_args()
+    need(platform.system()=='Darwin' and platform.machine()=='arm64','Use an Apple Silicon Mac with native tools.')
+    need(PIN['commit']==REV and PIN['upstream']==URL and sha(PATCH)==PIN['patch_sha256'],'Patch checksum mismatch')
+    need(not args.offline or args.source,'--offline requires --source and a populated Cargo cache')
+    need(1<=args.jobs<=32,'Expected 1 to 32 jobs')
+    for item in ['git']+([] if args.prepare_only else ['cargo','rustc','clang','ninja','cmake']):
+        need(shutil.which(item),'Missing tool '+item)
+    out=args.out.expanduser().resolve()
+    need(not any(out.is_relative_to(p) for p in ['/Volumes','/dev','/mnt','/media']),'Use a local folder')
+    need(not out.exists(),'Choose a new --out path. Existing builds are left intact.')
+    out.mkdir(parents=True,mode=0o700)
+    env=os.environ.copy()
+    env.update(GIT_LFS_SKIP_SMUDGE='1',GIT_CEILING_DIRECTORIES=str(out))
+    if args.source:
+        src=args.source.expanduser().resolve(strict=True)
+    else:
+        src=out/'reference'
+        run(['git','init','--quiet',src],out,env)
+        run(['git','remote','add','origin',URL],src,env)
+        run(['git','fetch','--depth=1','origin',REV],src,env)
+        run(['git','checkout','--detach',REV],src,env)
+        run(['git','submodule','update','--init','--recursive'],src,env)
+    tree=out/'src'
+    archive(src,REV,tree,env)
+    for name,revision in sorted(PIN['submodules'].items()):
+        need(name.startswith('crates/emulator-cpu-') and '..' not in Path(name).parts,'Unexpected dependency location')
+        archive(src/name,revision,tree/name,env)
+    apply=['git','apply','--whitespace=nowarn']
+    run(apply+['--check',PATCH],tree,env)
+    run(apply+[PATCH],tree,env)
+    for f,expected in PIN['files'].items():
+        need(sha(tree/f)==expected,'Source mismatch '+f)
+    print('Pinned FujiMod sources, submodules and 18 changed files verified.',flush=True)
+    if args.prepare_only:
+        return
+    if 'BOOST_ROOT' not in env and shutil.which('brew'):
+        found=subprocess.run(['brew','--prefix','boost'],capture_output=True,text=True)
+        if found.returncode==0:
+            env['BOOST_ROOT']=found.stdout.strip()
+    if 'BOOST_ROOT' in env:
+        base=Path(env['BOOST_ROOT'])
+        env.setdefault('Boost_INCLUDE_DIR',str(base/'include' if (base/'include/boost').is_dir() else base))
+    env.update(CARGO_TARGET_DIR=str(out/'target'),CARGO_INCREMENTAL='0',CARGO_PROFILE_RELEASE_DEBUG='0',
+               CARGO_PROFILE_RELEASE_LTO='false',CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16')
+    cmd=['cargo','build','--release','--locked','-p','fujimod-emulator-cli','-j',str(args.jobs)]
+    if args.offline:
+        cmd.append('--offline')
+    run(cmd,tree,env)
+    finish(out,tree,env)
+
+
+def finish(out,tree,env):
+    exe=out/'target/release/fujimod-emulator'
+    result=subprocess.run([exe,'--help'],cwd=tree,env=env,capture_output=True,text=True,check=True)
+    need('--camera' in result.stdout and '--screenshot' in result.stdout,'Unexpected command line')
+    output=out/'fujimod-emulator'
+    need(not output.exists() and not output.is_symlink(),'Refusing to replace an existing executable')
+    shutil.copyfile(exe,output)
+    output.chmod(0o755)
+    (out/'build.json').write_text(json.dumps(dict(commit=REV,patch=sha(PATCH),executable=sha(output)),indent=2)+'\n')
+    print('CLI ready:',output)
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (ValueError,OSError,subprocess.CalledProcessError) as exc:
+        sys.exit('Build stopped. '+str(exc))
