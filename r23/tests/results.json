@@ -1,0 +1,103 @@
+{
+  "release": "R23 RC1",
+  "model": "GFX50S II 2.12",
+  "status": "PC_CHECKS_PASSED_RC1",
+  "physical_r23_capture_verified": false,
+  "target_files": {
+    "FFINIT.BIN": "065879ba0e6a04d76d4c41367d4e00f9a772808361ca4c5d17905ffbea602000",
+    "FFBOOT.BIN": "c0dcce845067f9c14be702a9e9d5e0e056588eb925e1b43829c5890ca10c07a2",
+    "FFMOD.CFG": "bbfc65b4f327493d80a508da99215d6ea8f4618cc269d7c3a7ef1f8d914cb6ed"
+  },
+  "zip_sha256": "cc7dc8d13b5ce8aa595e994d3461afb90dbc6b92d3e5eacf9790ce2cdc463392",
+  "kernel_sha256": "0d44dd1d68f1224e0d71a77e333530a3e4fad795319adc1c98b0fd19bdded597",
+  "ram_sha256": "bf1c80a0698d992d88fd650aa41ad493d7a87bd522a24e9d11a7d830a19df49d",
+  "ffboot_crc32": "0xc89bc10c",
+  "public_tests": {
+    "synthetic_frames": 24,
+    "planner_cases": 90802
+  },
+  "local_upgrade_checks": {
+    "Python 3.12.16": 36,
+    "Python 3.9.6": 36
+  },
+  "supported_inputs": [
+    "R19S",
+    "R20",
+    "R21",
+    "R22"
+  ],
+  "local_emulation": {
+    "boot_stage2": {
+      "program_count": 0,
+      "programmed_ranges": [],
+      "overlay_entries": 0,
+      "write_enable": false,
+      "nor_64m_sha256_unchanged": true
+    },
+    "colour_modes": 22,
+    "arm_frames": 43,
+    "phase_luma_and_level_trials": 84,
+    "strong_trials": 72,
+    "performance_cases": 39,
+    "peak_instruction_bin_upper_bound": 81000000,
+    "jpeg_count": 62,
+    "images_by_test": {
+      "bench_virtual": 22,
+      "jpeg_extra": 17,
+      "city_virtual": 6,
+      "menu_toggle": 5,
+      "three_shutters": 12
+    },
+    "levels_matching_independent_runs": [
+      3,
+      0,
+      3,
+      0,
+      3
+    ],
+    "shutter_sequences": {
+      "es": [
+        3,
+        0,
+        3,
+        0
+      ],
+      "ms": [
+        3,
+        0,
+        3,
+        0
+      ],
+      "ef": [
+        3,
+        0,
+        3,
+        0
+      ]
+    },
+    "method": "Night scene replay. Farthest 5 px bin with median gain in R - max(G,B) of at least 10 vs OFF, measured outwards from bright edge. Not calibrated film or sensor data.",
+    "extent_px_R22_R23": {
+      "hotel": [
+        30,
+        70
+      ],
+      "sign": [
+        40,
+        80
+      ],
+      "shop": [
+        40,
+        70
+      ],
+      "circle": [
+        25,
+        55
+      ],
+      "amber": [
+        0,
+        0
+      ]
+    },
+    "scope": "Private computer test. Boot verified separately. Application images preloaded. Scene JPEG input at virtual RESZ or synthetic signals, not a physical sensor. MS/EF use a simulated timing setting. No new physical camera or media test. Never infer optical film fidelity or camera reliability."
+  }
+}
